@@ -1,10 +1,14 @@
 from collections.abc import Iterator
 from decimal import Decimal
+from uuid import uuid4
 
 import pytest
+from sqlalchemy import Engine
 from sqlalchemy.orm import Session
+from sqlalchemy.schema import CreateSchema, DropSchema
 
-from app.infrastructure.database import get_session
+from app.infrastructure.database import get_engine, get_session
+from app.infrastructure.models import Base
 from app.schemas import Order, OrderCreate, OrderStatus, User, UserCreate
 
 
@@ -125,10 +129,34 @@ def uow(users, orders):
     return FakeUnitOfWork(users, orders)
 
 
-@pytest.fixture
-def db_session() -> Iterator[Session]:
-    with get_session(test=True) as session:
+@pytest.fixture(scope="session")
+def postgres_engine() -> Iterator[Engine]:
+    schema_name = f"coffee_test_{uuid4().hex}"
+    engine = get_engine(test=True)
+    try:
+        engine.update_execution_options(schema_translate_map={None: schema_name})
+        with engine.begin() as connection:
+            connection.execute(CreateSchema(schema_name))
+            Base.metadata.create_all(connection)
+
         try:
-            yield session
+            yield engine
         finally:
-            session.rollback()
+            with engine.begin() as connection:
+                Base.metadata.drop_all(connection)
+                connection.execute(DropSchema(schema_name))
+    finally:
+        engine.dispose()
+
+
+@pytest.fixture
+def db_session(postgres_engine: Engine) -> Iterator[Session]:
+    with postgres_engine.connect() as connection:
+        transaction = connection.begin()
+        try:
+            with get_session(
+                bind=connection, join_transaction_mode="create_savepoint"
+            ) as session:
+                yield session
+        finally:
+            transaction.rollback()
